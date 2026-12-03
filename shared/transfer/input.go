@@ -33,11 +33,38 @@ func (i *Input) KeyAt(index int) string {
 	return i.Keys.Values[index]
 }
 
+// widenForGtly widens integer types omitted by xunsafe.(*Field).Set to int64.
+// Keep in sync with service/gtlyop.safeFieldType.
+func widenForGtly(v interface{}) interface{} {
+	switch actual := v.(type) {
+	case int32:
+		return int64(actual)
+	case int16:
+		return int64(actual)
+	case int8:
+		return int64(actual)
+	case uint:
+		return int64(actual)
+	case uint64:
+		return int64(actual)
+	case uint32:
+		return int64(actual)
+	case uint16:
+		return int64(actual)
+	case uint8:
+		return int64(actual)
+	case uintptr:
+		return int64(actual)
+	default:
+		return v
+	}
+}
+
 func (i *Input) ObjectAt(provider *gtly.Provider, index int) *gtly.Object {
 	result := provider.NewObject()
 	for j := range i.Values {
 		value := i.ValueAt(j)
-		result.SetValue(value.Key(), value.ValueAt(index))
+		result.SetValue(value.Key(), widenForGtly(value.ValueAt(index)))
 	}
 	return result
 }
