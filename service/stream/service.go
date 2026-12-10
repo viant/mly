@@ -2,6 +2,7 @@ package stream
 
 import (
 	"bytes"
+	stdjson "encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -99,13 +100,14 @@ func (s *Service) Log(data []byte, output interface{}, timeTaken time.Duration) 
 		return
 	}
 
-	hasBatchSize := bytes.Contains(data, []byte("batch_size"))
 	begin := bytes.IndexByte(data, '{')
 	end := bytes.LastIndexByte(data, '}')
-	if end == -1 {
+	if begin == -1 || end < begin {
 		s.logCounterNoEnd.Increment()
 		return
 	}
+
+	hasBatchSize, hasTimestamp := scanTopLevelJSONKeys(data[begin : end+1])
 
 	onDone := s.logMetric.Begin(time.Now())
 	stats := stat.NewValues()
@@ -125,7 +127,7 @@ func (s *Service) Log(data []byte, output interface{}, timeTaken time.Duration) 
 	tmsg.PutByte(',')
 
 	tmsg.PutInt("eval_duration", int(timeTaken.Microseconds()))
-	if bytes.Index(data, []byte("timestamp")) == -1 {
+	if !hasTimestamp {
 		tmsg.PutString("timestamp", time.Now().In(time.UTC).Format("2006-01-02 15:04:05.000-07"))
 	}
 
@@ -148,6 +150,79 @@ func (s *Service) Log(data []byte, output interface{}, timeTaken time.Duration) 
 	}
 
 	s.logCounterComplete.Increment()
+}
+
+// scanTopLevelJSONKeys reports whether the top-level JSON object in data has
+// exact property keys "batch_size" and "timestamp", ignoring key prefixes,
+// string values, and nested objects.
+func scanTopLevelJSONKeys(data []byte) (hasBatchSize, hasTimestamp bool) {
+	depth := 0
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '"':
+			start := i
+			i++
+			hasEscape := false
+			for i < len(data) {
+				if data[i] == '\\' {
+					hasEscape = true
+					i += 2
+					continue
+				}
+				if data[i] == '"' {
+					break
+				}
+				i++
+			}
+			if i >= len(data) {
+				return hasBatchSize, hasTimestamp
+			}
+			if depth != 1 {
+				continue
+			}
+
+			j := i + 1
+			for j < len(data) && isJSONWhitespace(data[j]) {
+				j++
+			}
+			if j >= len(data) || data[j] != ':' {
+				continue
+			}
+
+			quoted := data[start : i+1]
+			if jsonKeyEquals(quoted, hasEscape, common.BatchSizeKey) {
+				hasBatchSize = true
+			} else if jsonKeyEquals(quoted, hasEscape, "timestamp") {
+				hasTimestamp = true
+			}
+			if hasBatchSize && hasTimestamp {
+				return true, true
+			}
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+			if depth == 0 {
+				return hasBatchSize, hasTimestamp
+			}
+		}
+	}
+	return hasBatchSize, hasTimestamp
+}
+
+func jsonKeyEquals(quoted []byte, hasEscape bool, target string) bool {
+	if !hasEscape {
+		return len(quoted) == len(target)+2 && string(quoted[1:len(quoted)-1]) == target
+	}
+	var decoded string
+	if err := stdjson.Unmarshal(quoted, &decoded); err != nil {
+		return false
+	}
+	return decoded == target
+}
+
+func isJSONWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
 func writeObject(tmsg msg.Message, hasBatchSize bool, output interface{}, outputs []domain.Output) error {
