@@ -198,12 +198,12 @@ func (t *TritonEvaluator) Close() error {
 
 // For independent Triton server models, reloading is not supported.
 func (t *TritonEvaluator) ReloadIfNeeded(ctx context.Context) error {
-	ready, err := t.service.Client.ModelReady(ctx, t.modelName)
+	ready, loaded, err := t.service.EnsureModelLoaded(ctx, t.modelName, t.repositoryExplicit)
 	if err != nil {
-		return fmt.Errorf("failed to check Triton model %s health: %w", t.modelName, err)
+		return err
 	}
 
-	if ready && t.signature != nil {
+	if ready && t.signature != nil && !loaded {
 		// only a health check
 		return nil
 	}
@@ -213,18 +213,6 @@ func (t *TritonEvaluator) ReloadIfNeeded(ctx context.Context) error {
 			return fmt.Errorf("model %s not ready and Triton is not in EXPLICIT Model Control Mode: %w", t.modelName, err)
 		}
 
-		err = t.service.Client.ModelLoad(ctx, t.modelName)
-		if err != nil {
-			return fmt.Errorf("failed to load Triton model %s: %w", t.modelName, err)
-		}
-
-		ready, err = t.service.Client.ModelReady(ctx, t.modelName)
-		if err != nil {
-			return fmt.Errorf("failed to check Triton model %s health after loading: %w", t.modelName, err)
-		}
-	}
-
-	if !ready {
 		return fmt.Errorf("model %s is not ready after loading", t.modelName)
 	}
 

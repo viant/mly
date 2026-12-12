@@ -21,6 +21,11 @@ import (
 	"gopkg.in/yaml.v2"
 )
 
+// modelUnloadTimeout bounds an unload RPC. A committed reload starts unloads in
+// the background, and a failed reload releases models it registered before
+// returning; either path has to stop waiting if the server stops answering.
+const modelUnloadTimeout = 30 * time.Second
+
 type modelSignature struct {
 	name      string
 	signature *domain.Signature
@@ -149,6 +154,18 @@ func (r *Router) ReloadIfNeeded(ctx context.Context) error {
 
 // applyRouterConfig will both update evaluators to new configuration state and verify and build the signature
 func (r *Router) applyRouterConfig(ctx context.Context, newConfig *router.RoutingConfig) error {
+	// Keyed by model name so a model that is both the global model and an
+	// entity is released once. makeRoutedEvaluator registers usage before
+	// validation; if this attempt does not commit, those registrations would
+	// pin the model for every router that shares it.
+	createdModels := make(map[string]struct{})
+	committed := false
+	defer func() {
+		if !committed {
+			r.releaseCreatedModels(createdModels)
+		}
+	}()
+
 	modelsToUnload := make(map[string]struct{})
 	reuseEvaluators := make(map[string]platform.PlatformEvaluator)
 	var reuseGlobal platform.PlatformEvaluator
@@ -168,8 +185,10 @@ func (r *Router) applyRouterConfig(ctx context.Context, newConfig *router.Routin
 		oldConfig = r.routingConfig
 	}()
 
+	oldModels := make(map[string]struct{})
 	if oldConfig != nil {
 		for _, entity := range oldConfig.EntityMapping {
+			oldModels[entity.ModelName] = struct{}{}
 			modelsToUnload[entity.ModelName] = struct{}{}
 			if evaluator, ok := r.routingTable[entity.ModelName]; ok {
 				reuseEvaluators[entity.ModelName] = evaluator
@@ -177,6 +196,7 @@ func (r *Router) applyRouterConfig(ctx context.Context, newConfig *router.Routin
 		}
 
 		if oldConfig.GlobalModelName != "" {
+			oldModels[oldConfig.GlobalModelName] = struct{}{}
 			modelsToUnload[oldConfig.GlobalModelName] = struct{}{}
 		}
 	}
@@ -211,12 +231,20 @@ func (r *Router) applyRouterConfig(ctx context.Context, newConfig *router.Routin
 			continue
 		}
 
+		if oldConfig != nil && model == oldConfig.GlobalModelName && reuseGlobal != nil {
+			newRoutingTable[model] = reuseGlobal
+			continue
+		}
+
 		evaluator, err := r.makeRoutedEvaluator(model)
 
 		if err != nil {
 			return fmt.Errorf("failed to create Routed Evaluator for model %s: %w", model, err)
 		}
 
+		if _, alreadyHeld := oldModels[model]; !alreadyHeld {
+			createdModels[model] = struct{}{}
+		}
 		newRoutingTable[model] = evaluator
 	}
 
@@ -233,6 +261,9 @@ func (r *Router) applyRouterConfig(ctx context.Context, newConfig *router.Routin
 			globalEvaluator, err = r.makeRoutedEvaluator(globalModelName)
 			if err != nil {
 				return fmt.Errorf("failed to create Routed Evaluator for global model %s: %w", globalModelName, err)
+			}
+			if _, alreadyHeld := oldModels[globalModelName]; !alreadyHeld {
+				createdModels[globalModelName] = struct{}{}
 			}
 		}
 	}
@@ -493,13 +524,15 @@ func (r *Router) applyRouterConfig(ctx context.Context, newConfig *router.Routin
 		}
 	}()
 
+	committed = true
+
 	for model := range modelsToUnload {
 		r.unloadGauge.Inc()
 
 		go func(modelName string) {
 			defer r.unloadGauge.Dec()
 
-			ctxTo, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctxTo, cancel := context.WithTimeout(context.Background(), modelUnloadTimeout)
 			defer cancel()
 			r.debugLogf("request to unload model: %s", modelName)
 
@@ -594,6 +627,22 @@ func (r *Router) isModified(snapshot *config.Modified) bool {
 	r.configLock.RUnlock()
 
 	return !(modified.Max.Equal(snapshot.Max) && modified.Min.Equal(snapshot.Min))
+}
+
+// releaseCreatedModels drops usage for models this attempt registered and,
+// when no other router still holds one, unloads it. The context is detached
+// from the caller's context so a cancelled reload still releases what it registered.
+func (r *Router) releaseCreatedModels(models map[string]struct{}) {
+	if r.unloader == nil {
+		return
+	}
+	for modelName := range models {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), modelUnloadTimeout)
+		if err := r.unloadModel(cleanupCtx, modelName); err != nil {
+			r.debugLogf("failed to unload model %s after failed reload: %v", modelName, err)
+		}
+		cancel()
+	}
 }
 
 func (r *Router) unloadModel(ctx context.Context, modelName string) error {
